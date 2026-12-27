@@ -84,6 +84,10 @@ export const searchSongs = async (query, abortSignal) => {
 //      normal IP — e.g. locally for the web build; Render is bot-blocked)
 //   3. Public Piped mirrors (community-run, frequently down)
 
+const SERVER_REST_MS = 10 * 60 * 1000;
+let serverFailures = 0;
+let serverRetryAt = 0;
+
 const YOUTUBE_ID = /^[A-Za-z0-9_-]{11}$/;
 
 async function resolveVideoId(title, artist, id) {
@@ -105,7 +109,7 @@ async function resolveVideoId(title, artist, id) {
 async function resolveViaBackend(title, artist, videoId) {
   const res = await api.get('/stream', {
     params: { title, artist, id: videoId },
-    timeout: 25000,
+    timeout: 10000,
   });
   return res.data?.url ? { url: res.data.url, source: 'backend' } : null;
 }
@@ -121,17 +125,21 @@ export const getStreamUrl = async (title, artist, id) => {
     console.warn('[api] on-device YouTube resolve failed:', e.message);
   }
 
-  if (audioUrls.length === 0) {
-    try {
-      const backend = await resolveViaBackend(title, artist, videoId);
-      if (backend) audioUrls.push(backend);
-    } catch (e) {
-      console.warn('[api] backend stream resolve failed:', e.message);
-    }
-  }
+  // Asked together, and left alone for a while once they keep failing: waiting
+  // for each in turn meant up to half a minute of silence before every song.
+  if (audioUrls.length === 0 && Date.now() >= serverRetryAt) {
+    const [backend, piped] = await Promise.allSettled([
+      resolveViaBackend(title, artist, videoId),
+      getDirectAudioUrls(videoId),
+    ]);
+    if (backend.status === 'fulfilled' && backend.value) audioUrls.push(backend.value);
+    if (piped.status === 'fulfilled') audioUrls.push(...piped.value);
 
-  if (audioUrls.length === 0) {
-    audioUrls.push(...(await getDirectAudioUrls(videoId)));
+    serverFailures = audioUrls.length ? 0 : serverFailures + 1;
+    if (serverFailures >= 2) {
+      serverFailures = 0;
+      serverRetryAt = Date.now() + SERVER_REST_MS;
+    }
   }
 
   console.log(`[api] ${videoId}: ${audioUrls.map(c => c.source || 'piped').join(', ') || 'no sources'}`);

@@ -16,6 +16,7 @@ import { useAudioPlayer, useAudioPlayerStatus, setAudioModeAsync } from 'expo-au
 import { getStreamUrl, logPlay, getRecommendations, getArtistTracks, getTrending } from '../api';
 import * as Storage from '../services/StorageService';
 import { trackArt } from '../utils/trackArt';
+import { hasBackgroundService, updateBackground, onBackgroundCommand } from '../services/BackgroundService';
 import { useTiltGestures, DEFAULT_TILT_MAP } from '../services/TiltGestureService';
 
 const PlayerContext = createContext(null);
@@ -42,6 +43,9 @@ const PREFETCH_TTL_MS = 20 * 60 * 1000;
 // long is treated as dead (expired URL, dropped connection) and re-resolved.
 const STALL_TIMEOUT_MS = 9000;
 const MAX_RECOVERIES_PER_TRACK = 2;
+// The YouTube player gets longer: an ad doesn't move the position.
+const BRIDGE_STALL_TIMEOUT_MS = 45000;
+const MAX_STALLED_SONGS = 3;
 
 // Every queued track remembers how it got there, so starting a new song can
 // drop an old playlist or autoplay run without touching songs the user
@@ -137,6 +141,8 @@ export function PlayerProvider({ children }) {
   const lastProgressRef = useRef({ at: 0, pos: -1 });
   const recoveringRef = useRef(false);
   const recoveriesRef = useRef(0);
+  const stalledSongsRef = useRef(0);
+  const prefetchFailedAtRef = useRef(0);
   const autoplayRef = useRef(true);
   const autoplayBusyRef = useRef(false);
 
@@ -279,6 +285,24 @@ export function PlayerProvider({ children }) {
     return () => clearTimeout(persistSettingsTimer.current);
   }, [volume, crossfadeDuration, playbackSpeed, bassBoostOn, fadeInEnabled, tiltGesturesEnabled, tiltGestureMap, autoplayEnabled]);
 
+  // Resolve the next song ahead of time, whichever engine is playing, so the
+  // change of songs needs no network round-trip (see playTrackInternal).
+  const prefetchNextRef = useRef(null);
+  prefetchNextRef.current = (posMs, durMs) => {
+    const nextUp = queueRef.current[0];
+    if (!nextUp || durMs <= 0 || durMs - posMs > PREFETCH_LEAD_MS) return;
+    if (prefetchRef.current?.id === nextUp.id || prefetchingRef.current === nextUp.id) return;
+    if (Date.now() - prefetchFailedAtRef.current < 10000) return;
+    prefetchingRef.current = nextUp.id;
+    getStreamUrl(nextUp.title, nextUp.artist, nextUp.id)
+      .then((data) => {
+        // No direct stream is an answer too: the YouTube player starts at once.
+        if (data?.videoId) prefetchRef.current = { id: nextUp.id, data, at: Date.now() };
+      })
+      .catch(() => { prefetchFailedAtRef.current = Date.now(); })
+      .finally(() => { if (prefetchingRef.current === nextUp.id) prefetchingRef.current = null; });
+  };
+
   // ─── Native (expo-audio) Status → App State ──────────────
 
   useEffect(() => {
@@ -313,20 +337,7 @@ export function PlayerProvider({ children }) {
       playTrackRef.current(next, true);
     }
 
-    // Resolve the next song's stream ahead of time (see playTrackInternal).
-    const nextUp = queueRef.current[0];
-    if (
-      nextUp && durMs > 0 && durMs - posMs <= PREFETCH_LEAD_MS &&
-      prefetchRef.current?.id !== nextUp.id && prefetchingRef.current !== nextUp.id
-    ) {
-      prefetchingRef.current = nextUp.id;
-      getStreamUrl(nextUp.title, nextUp.artist, nextUp.id)
-        .then((data) => {
-          if (data?.audioUrls?.length) prefetchRef.current = { id: nextUp.id, data, at: Date.now() };
-        })
-        .catch(() => {})
-        .finally(() => { if (prefetchingRef.current === nextUp.id) prefetchingRef.current = null; });
-    }
+    prefetchNextRef.current(posMs, durMs);
 
     // While the next song is loading, the player can still report the
     // previous one as ended — acting on that would skip the new song.
@@ -342,7 +353,7 @@ export function PlayerProvider({ children }) {
     if (
       upNext && status.playing && durMs > 0 && durMs - posMs <= HANDOFF_LEAD_MS &&
       repeatModeRef.current !== 'one' && !crossfadeTimerRef.current && !endHandledRef.current &&
-      prefetchRef.current?.id === upNext.id
+      prefetchRef.current?.id === upNext.id && prefetchRef.current.data.audioUrls?.length > 0
     ) {
       endHandledRef.current = true;
       handleTrackEndRef.current();
@@ -362,9 +373,14 @@ export function PlayerProvider({ children }) {
       if (playbackModeRef.current !== 'bridge' || !data) return;
       const posMs = data.currentTime ? data.currentTime * 1000 : 0;
       const durMs = data.duration ? data.duration * 1000 : 0;
+      if (Math.abs(posMs - lastProgressRef.current.pos) > 200) {
+        lastProgressRef.current = { at: Date.now(), pos: posMs };
+        if (posMs > 1000) stalledSongsRef.current = 0;
+      }
       setPosition(posMs);
       positionRef.current = posMs;
       setDuration(durMs);
+      prefetchNextRef.current(posMs, durMs);
 
       if (
         crossfadeRef.current > 0 &&
@@ -386,8 +402,13 @@ export function PlayerProvider({ children }) {
       if (playbackModeRef.current !== 'bridge' || !data) return;
       if (data.state === 'playing' && !isLoadingRef.current) {
         setIsPlaying(true);
+        if (soundRef.current) soundRef.current.playing = true;
+        lastProgressRef.current.at = Date.now();
       } else if (data.state === 'paused' && !isLoadingRef.current) {
         setIsPlaying(false);
+        // Also when a call or another app paused it, so that the next press
+        // of play resumes instead of pausing again.
+        if (soundRef.current) soundRef.current.playing = false;
       }
     };
 
@@ -407,12 +428,24 @@ export function PlayerProvider({ children }) {
       setTimeout(() => handleTrackEndRef.current(), 1000);
     };
 
+    const onGone = () => {
+      if (playbackModeRef.current !== 'bridge' || !soundRef.current) return;
+      if (soundRef.current.playing) {
+        YTBridge.play(soundRef.current.videoId, positionRef.current / 1000);
+      } else {
+        // Nothing is loaded any more: play starts the song again.
+        soundRef.current = null;
+      }
+    };
+
+    YTBridge.on('gone', onGone);
     YTBridge.on('timeUpdate', onTimeUpdate);
     YTBridge.on('stateChange', onStateChange);
     YTBridge.on('ended', onEnded);
     YTBridge.on('error', onError);
 
     return () => {
+      YTBridge.off('gone', onGone);
       YTBridge.off('timeUpdate', onTimeUpdate);
       YTBridge.off('stateChange', onStateChange);
       YTBridge.off('ended', onEnded);
@@ -526,9 +559,12 @@ export function PlayerProvider({ children }) {
         // fall back to the official YouTube embed so playback doesn't just
         // fail. This path does show YouTube's ads.
         console.warn('[PlayerContext] All direct audio sources failed — falling back to YouTube embed (ads)');
-        try { player.pause(); player.clearLockScreenControls(); } catch (e) {}
+        try { player.pause(); if (!hasBackgroundService) player.clearLockScreenControls(); } catch (e) {}
         playbackModeRef.current = 'bridge';
         setPlaybackMode('bridge');
+        lastProgressRef.current = { at: Date.now(), pos: -1 };
+        setPosition(0);
+        positionRef.current = 0;
         YTBridge.play(videoId);
         soundRef.current = { playing: true, mode: 'bridge', videoId };
       }
@@ -536,6 +572,9 @@ export function PlayerProvider({ children }) {
       setIsPlaying(true);
       setIsLoading(false);
       isLoadingRef.current = false;
+      // The fade into this song is over. Left set, it would keep this song's own
+      // end from starting the next one.
+      crossfadeTimerRef.current = null;
 
       // Apply volume + speed on whichever engine is active
       const effectiveVol = bassBoostRef.current ? Math.min(volumeRef.current * 1.3, 1.0) : volumeRef.current;
@@ -546,7 +585,8 @@ export function PlayerProvider({ children }) {
           player.volume = effectiveVol;
         }
         if (playbackSpeed !== 1.0) player.setPlaybackRate(playbackSpeed);
-        try {
+        // Android has its own lock-screen player, kept across songs.
+        if (!hasBackgroundService) try {
           player.setActiveForLockScreen(true, {
             title: track.title,
             artist: track.artist,
@@ -574,6 +614,7 @@ export function PlayerProvider({ children }) {
     } catch (e) {
       if (playLockRef.current !== myLock) return;
       console.error('Play failed:', e);
+      crossfadeTimerRef.current = null;
       setError(`Failed to play "${track.title}"`);
       setIsLoading(false);
       isLoadingRef.current = false;
@@ -640,6 +681,7 @@ export function PlayerProvider({ children }) {
     } else if (autoplayRef.current) {
       startAutoplayRef.current();
     } else {
+      if (soundRef.current) soundRef.current.playing = false;
       setIsPlaying(false);
     }
   }, [player]);
@@ -715,6 +757,7 @@ export function PlayerProvider({ children }) {
     if (!picks.length) {
       setIsLoading(false);
       isLoadingRef.current = false;
+      if (soundRef.current) soundRef.current.playing = false;
       setIsPlaying(false);
       return;
     }
@@ -781,9 +824,34 @@ export function PlayerProvider({ children }) {
     }
   }, [player]);
 
+  // The same for the YouTube player: start it again once, then move on. Gives
+  // up after a few songs so that a lost connection doesn't empty the queue.
+  const checkBridge = () => {
+    if (!soundRef.current?.playing || isLoadingRef.current) return;
+    if (Date.now() - lastProgressRef.current.at <= BRIDGE_STALL_TIMEOUT_MS) return;
+    lastProgressRef.current = { at: Date.now(), pos: -1 };
+
+    if (recoveriesRef.current < 1) {
+      recoveriesRef.current += 1;
+      if (!YTBridge.isReady()) YTBridge.reload();
+      YTBridge.play(soundRef.current.videoId, positionRef.current / 1000);
+      return;
+    }
+    stalledSongsRef.current += 1;
+    if (stalledSongsRef.current < MAX_STALLED_SONGS) {
+      handleTrackEndRef.current();
+      return;
+    }
+    stalledSongsRef.current = 0;
+    YTBridge.stop();
+    soundRef.current = null;
+    setIsPlaying(false);
+    setError('Playback stopped. Check your connection and press play.');
+  };
+
   useEffect(() => {
     const id = setInterval(() => {
-      if (playbackModeRef.current !== 'native') return;
+      if (playbackModeRef.current === 'bridge') { checkBridge(); return; }
       if (!soundRef.current?.playing || isLoadingRef.current || recoveringRef.current) return;
       if (Date.now() - lastProgressRef.current.at <= STALL_TIMEOUT_MS) return;
 
@@ -843,7 +911,31 @@ export function PlayerProvider({ children }) {
     } else {
       YTBridge.seekTo(ms / 1000);
     }
+    announceRef.current(ms);
   }, [player]);
+
+  // ─── Background service & lock screen (Android) ──────────
+  const announceRef = useRef(null);
+  const announcedRef = useRef(false);
+  announceRef.current = (positionMs = positionRef.current) => {
+    // A song restored after a restart isn't shown until it is played.
+    if (!currentTrack || (!announcedRef.current && !isPlaying && !isLoading)) return;
+    announcedRef.current = true;
+    updateBackground({
+      title: currentTrack.title || '',
+      artist: currentTrack.artist || '',
+      artwork: trackArt(currentTrack) || null,
+      // Loading counts as playing: that is when the app must not fall asleep.
+      playing: isPlaying || isLoading,
+      positionMs: isLoading ? 0 : positionMs,
+      durationMs: isLoading ? 0 : duration,
+      speed: playbackSpeed,
+    });
+  };
+  const wholeDuration = Math.round(duration / 1000);
+  useEffect(() => {
+    announceRef.current();
+  }, [currentTrack, isPlaying, isLoading, wholeDuration, playbackSpeed]);
 
   const changeVolume = useCallback(async (vol) => {
     setVolume(vol);
@@ -909,6 +1001,18 @@ export function PlayerProvider({ children }) {
       playTrackRef.current(prev);
     }
   }, [player]);
+
+  // Buttons on the lock screen, in the notification and on headphones.
+  const commandRef = useRef(null);
+  commandRef.current = ({ name, positionMs }) => {
+    const playing = playbackModeRef.current === 'native'
+      ? player.playing : !!soundRef.current?.playing;
+    if (name === 'next') playNext();
+    else if (name === 'previous') playPrevious();
+    else if (name === 'seek') seekTo(positionMs);
+    else if ((name === 'play' && !playing) || (name === 'pause' && playing)) togglePlay();
+  };
+  useEffect(() => onBackgroundCommand((event) => commandRef.current(event)), []);
 
   // Tilt gestures need every transport action defined above this point.
   useTiltGestures({

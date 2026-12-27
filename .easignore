@@ -1,0 +1,30 @@
+# What "eas build" must not upload. Expo reads this file instead of every
+# .gitignore, so private and generated files have to be listed here too.
+
+# Private
+.env
+.env.*
+cookies.txt
+*.db
+*.sqlite3
+*.keystore
+*.jks
+
+# Not part of the app
+/backend/
+/errors/
+/*.js
+/*.json
+.claude/
+.cache/
+
+# Generated
+node_modules/
+/frontend/android/
+/frontend/ios/
+dist/
+web-build/
+.expo/
+__pycache__/
+*.apk
+*.aab

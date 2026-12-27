@@ -3,7 +3,7 @@
 // Singleton pattern — one bridge controls all playback
 // React Native communicates via postMessage ↔ onMessage
 
-import React, { useRef, useEffect, useCallback } from 'react';
+import React, { useRef, useEffect, useCallback, useState } from 'react';
 import { View, Platform } from 'react-native';
 import { WebView } from 'react-native-webview';
 
@@ -26,8 +26,15 @@ export const YTBridge = {
     }
   },
 
-  play(videoId) {
-    this.send({ command: 'play', videoId });
+  play(videoId, startSeconds = 0) {
+    this.send({ command: 'play', videoId, startSeconds });
+  },
+
+  // Starts the hidden page afresh, e.g. when it was opened without a connection.
+  reload() {
+    webViewReady = false;
+    commandQueue.length = 0;
+    this.emit('reload');
   },
 
   pause() {
@@ -191,7 +198,7 @@ const PLAYER_HTML = `
         case 'play':
           currentVideoId = cmd.videoId;
           try {
-            player.loadVideoById(cmd.videoId);
+            player.loadVideoById({ videoId: cmd.videoId, startSeconds: cmd.startSeconds || 0 });
           } catch(e) {
             send({ event: 'error', code: -1, message: e.message });
           }
@@ -232,6 +239,20 @@ const PLAYER_HTML = `
 
 export default function YouTubePlayerBridge() {
   const ref = useRef(null);
+  const [version, setVersion] = useState(0);
+
+  useEffect(() => {
+    const onReload = () => setVersion(v => v + 1);
+    YTBridge.on('reload', onReload);
+    return () => YTBridge.off('reload', onReload);
+  }, []);
+
+  // Android may drop the page's process to free memory. Unhandled, that
+  // closes the whole app.
+  const onGone = useCallback(() => {
+    YTBridge.reload();
+    YTBridge.emit('gone');
+  }, []);
 
   const onMessage = useCallback((event) => {
     try {
@@ -261,13 +282,15 @@ export default function YouTubePlayerBridge() {
       webViewReady = false;
       webViewRef = null;
     };
-  });
+  }, [version]);
 
   return (
     <View style={{ height: 0, width: 0, opacity: 0, position: 'absolute', top: -100 }}
           pointerEvents="none">
       <WebView
+        key={version}
         ref={ref}
+        onRenderProcessGone={onGone}
         source={{ html: PLAYER_HTML, baseUrl: 'https://www.youtube.com' }}
         originWhitelist={['*']}
         onMessage={onMessage}
