@@ -88,6 +88,10 @@ export const YTBridge = {
 
 // ─── HTML for the YouTube IFrame Player ───────────────────────
 
+// YouTube wants to know which app embeds its player: the app's own id, as an
+// address. It answers with error 152 if the page claims to be youtube.com.
+const APP_ORIGIN = 'https://com.tilt.music';
+
 const PLAYER_HTML = `
 <!DOCTYPE html>
 <html>
@@ -130,7 +134,7 @@ const PLAYER_HTML = `
           modestbranding: 1,
           rel: 0,
           playsinline: 1,
-          origin: 'https://www.youtube.com'
+          origin: '${APP_ORIGIN}'
         },
         events: {
           onReady: function(e) {
@@ -291,7 +295,7 @@ export default function YouTubePlayerBridge() {
         key={version}
         ref={ref}
         onRenderProcessGone={onGone}
-        source={{ html: PLAYER_HTML, baseUrl: 'https://www.youtube.com' }}
+        source={{ html: PLAYER_HTML, baseUrl: APP_ORIGIN }}
         originWhitelist={['*']}
         onMessage={onMessage}
         javaScriptEnabled={true}

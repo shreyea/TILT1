@@ -10,7 +10,7 @@
 //
 // Persists: audio settings, history, queue, last track via StorageService
 import React, { createContext, useContext, useState, useRef, useCallback, useEffect } from 'react';
-import { Platform, PermissionsAndroid } from 'react-native';
+import { Platform, PermissionsAndroid, ToastAndroid } from 'react-native';
 import { YTBridge } from '../components/YouTubePlayerBridge';
 import { useAudioPlayer, useAudioPlayerStatus, setAudioModeAsync } from 'expo-audio';
 import { getStreamUrl, logPlay, getRecommendations, getArtistTracks, getTrending } from '../api';
@@ -168,6 +168,11 @@ export function PlayerProvider({ children }) {
   const historyRef = useRef(history);
   useEffect(() => { positionRef.current = position; }, [position]);
   useEffect(() => { historyRef.current = history; }, [history]);
+
+  // Say it when a song can't be played; silence looks like a dead app.
+  useEffect(() => {
+    if (error && Platform.OS === 'android') ToastAndroid.show(error, ToastAndroid.LONG);
+  }, [error]);
 
   // ─── Audio Session Setup ─────────────────────────────────
 
@@ -422,9 +427,18 @@ export function PlayerProvider({ children }) {
     const onError = (data) => {
       if (playbackModeRef.current !== 'bridge') return;
       console.error('[YTBridge] Playback error:', data?.code);
-      setError('Playback error. Trying next track...');
       setIsLoading(false);
       isLoadingRef.current = false;
+      // Several in a row is not about the songs: keep the rest of the queue.
+      stalledSongsRef.current += 1;
+      if (stalledSongsRef.current >= MAX_STALLED_SONGS) {
+        stalledSongsRef.current = 0;
+        soundRef.current = null;
+        setIsPlaying(false);
+        setError(`YouTube could not play this (code ${data?.code}). Press play to try again.`);
+        return;
+      }
+      setError('Playback error. Trying next track...');
       setTimeout(() => handleTrackEndRef.current(), 1000);
     };
 

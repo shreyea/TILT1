@@ -129,7 +129,7 @@ async function resolveVideoId(title, artist, id) {
 async function resolveViaBackend(title, artist, videoId) {
   const res = await api.get('/stream', {
     params: { title, artist, id: videoId },
-    timeout: 10000,
+    timeout: 25000,
   });
   return res.data?.url ? { url: res.data.url, source: 'backend' } : null;
 }
