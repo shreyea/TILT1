@@ -16,6 +16,7 @@ import TrackItem from '../components/TrackItem';
 import TrackActionSheet from '../components/TrackActionSheet';
 import ListeningModal from '../components/ListeningModal';
 import { getRecommendations, getBasedSuggestions, getTrending, getNewReleases, getArtistTracks } from '../api';
+import * as Storage from '../services/StorageService';
 import { SPACING } from '../theme';
 import { trackArt } from '../utils/trackArt';
 
@@ -45,9 +46,23 @@ export default function HomeScreen() {
   const loadFeed = useCallback(async () => {
     try {
       setLoadingTrending(true);
+      // Last time's lists first: the server can take a minute to wake up.
+      const saved = await Storage.getHomeFeed();
+      if (saved) {
+        setTrending(prev => (prev.length ? prev : saved.trending || []));
+        setNewReleases(prev => (prev.length ? prev : saved.newReleases || []));
+        if (saved.trending?.length) setLoadingTrending(false);
+      }
       const [t, nr] = await Promise.all([getTrending(15), getNewReleases(10)]);
-      setTrending(t || []);
-      setNewReleases(nr || []);
+      // An empty answer means it failed; keep what is on screen.
+      if (t?.length) setTrending(t);
+      if (nr?.length) setNewReleases(nr);
+      if (t?.length || nr?.length) {
+        Storage.saveHomeFeed({
+          trending: t?.length ? t : saved?.trending || [],
+          newReleases: nr?.length ? nr : saved?.newReleases || [],
+        });
+      }
     } catch (e) {
       console.warn('loadFeed failed (non-fatal):', e);
     } finally {

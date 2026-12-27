@@ -424,7 +424,9 @@ def log_play(track: TrackInput):
 
 @app.get('/health')
 def health():
-    return {'status': 'ok', 'service': 'music-streaming-api'}
+    # The commit tells which version Render is running.
+    version = os.environ.get('RENDER_GIT_COMMIT', 'local')[:7]
+    return {'status': 'ok', 'service': 'music-streaming-api', 'version': version}
 
 
 # ─── Root Endpoint ─────────────────────────────────────────

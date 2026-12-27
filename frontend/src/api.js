@@ -37,7 +37,27 @@ const api = axios.create({
 // caller instead made it resolve empty — e.g. autoplay asking for
 // recommendations at the same moment as the Home screen got nothing back.)
 const inflight = new Map();
-const rawGet = api.get.bind(api);
+const plainGet = api.get.bind(api);
+
+// Render's free tier sleeps and can take a minute to answer the first call.
+// Lists and search keep asking until it is up; a song lookup doesn't wait,
+// because it has other sources to turn to.
+const WAKE_RETRY_DELAYS_MS = [3000, 6000, 10000];
+const serverIsAsleep = (e) => !e.response || [502, 503, 504].includes(e.response.status);
+
+async function rawGet(url, config = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await plainGet(url, config);
+    } catch (e) {
+      const giveUp = url === '/stream' || attempt >= WAKE_RETRY_DELAYS_MS.length
+        || axios.isCancel(e) || config.signal?.aborted || !serverIsAsleep(e);
+      if (giveUp) throw e;
+      await new Promise(r => setTimeout(r, WAKE_RETRY_DELAYS_MS[attempt]));
+      if (config.signal?.aborted) throw e;
+    }
+  }
+}
 
 api.get = (url, config = {}) => {
   // Abortable calls (live search) must stay independent.

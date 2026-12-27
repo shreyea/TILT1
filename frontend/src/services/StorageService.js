@@ -9,6 +9,7 @@ const KEYS = {
   THEME: '@tilt_theme',
   AUDIO_SETTINGS: '@tilt_audio_settings',
   HISTORY: '@tilt_history',
+  HOME_FEED: '@tilt_home_feed',
   INTRO_SHOWN: '@tilt_intro_shown',
   LAST_TRACK: '@tilt_last_track',
   QUEUE: '@tilt_queue',
@@ -81,6 +82,16 @@ export async function getHistory() {
 export async function saveHistory(history) {
   // Cap at 50 entries
   return setJSON(KEYS.HISTORY, (history || []).slice(0, 50));
+}
+
+// ─── Home Lists (shown while the server wakes up) ─────────────
+
+export async function getHomeFeed() {
+  return getJSON(KEYS.HOME_FEED, null);
+}
+
+export async function saveHomeFeed(feed) {
+  return setJSON(KEYS.HOME_FEED, feed);
 }
 
 // ─── Intro Screen ─────────────────────────────────────────────
